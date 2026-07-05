@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net"
 	"syscall"
@@ -96,4 +97,100 @@ func DialTimeout(network, address string, timeout time.Duration) (net.Conn, erro
 		Timeout: timeout,
 	}
 	return d.Dial(network, address)
+}
+
+func TestDialTimeout(t *testing.T) {
+	// Ensuring that a connection does not block a thread and instead opts to timeout if taking too long.
+	conn, err := DialTimeout("tcp", "10.0.0.1:http", 5*time.Second)
+	if err == nil {
+		conn.Close()
+		t.Fatal("connection did not time out")
+	}
+
+	// Assert that the error was a network error (not some config error).
+	nErr, ok := err.(net.Error)
+	if !ok {
+		t.Fatal(err)
+	}
+
+	if !nErr.Timeout() {
+		t.Fatal("error is not a timeout")
+	}
+}
+
+// Alternative DialTimeout utilising a context object with a deadline.
+func TestDialContext(t *testing.T) {
+	// How much time the context is allowed to take to create a connection.
+	dl := time.Now().Add(5 * time.Second)
+
+	// Create the context object passing the deadline time.
+	ctx, cancel := context.WithDeadline(context.Background(), dl)
+	defer cancel()
+
+	// Create Dialer object.
+	var d net.Dialer
+
+	// Override dialers Control function to do nothing but sleep, forcing connection to miss the deadline.
+	d.Control = func(_, _ string, _ syscall.RawConn) error {
+		// Sleep long enough to reach context deadline
+		time.Sleep(5*time.Second + time.Millisecond)
+		return nil
+	}
+
+	// Attempt to create a connection ensuring to pass the created context.
+	conn, err := d.DialContext(ctx, "tcp", "10.0.0.0:80")
+
+	if err == nil {
+		// The context failed to cancel the connection.
+		conn.Close()
+		t.Fatal("connection did not timeout")
+	}
+
+	// Ensure error indeed was a network error, specificically a timeout error.
+	nErr, ok := err.(net.Error)
+	if !ok {
+		t.Error(err)
+	} else {
+		if !nErr.Timeout() {
+			t.Errorf("error was not a timeout: %v", err)
+		}
+	}
+
+	// We expect the context.DeadlineExceeded error only.
+	if ctx.Err() != context.DeadlineExceeded {
+		t.Errorf("error is not a timeout")
+	}
+}
+
+// A context can be cancelled manually (no need for a deadline).
+func TestDialContextCancel(t *testing.T) {
+	// Cancellable context no deadline needed.
+	ctx, cancel := context.WithCancel(context.Background())
+	sync := make(chan struct{})
+
+	// Create goroutine to attempt to form a connection, we will the context immediatley after.
+	go func() {
+		defer func() { sync <- struct{}{} }()
+
+		var d net.Dialer
+		d.Control = func(_, _ string, _ syscall.RawConn) error {
+			time.Sleep(time.Second)
+			return nil
+		}
+		conn, err := d.DialContext(ctx, "tcp", "10.0.0.1:80")
+		if err != nil {
+			t.Log(err)
+			return
+		}
+		conn.Close()
+		t.Error("connection did not time out")
+	}()
+
+	// Call cancel immediately.
+	cancel()
+	<-sync
+
+	if ctx.Err() != context.Canceled {
+		t.Errorf("expected cancelled context; actual: %q", ctx.Err())
+	}
 }
