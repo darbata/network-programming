@@ -262,4 +262,76 @@ func TestDialContextCancelFanOut(t *testing.T) {
 	t.Logf("dialer %d retrieved the resource", response)
 }
 
-// Deadlines for Read and Write events
+// Deadlines for Read and Write events.
+// Used to provide client time to send data, on each new data send, the deadline is pushed further allocating
+// more time for the seemingly active client.
+func TestDeadline(t *testing.T) {
+	sync := make(chan struct{})
+
+	// Test listener for the connection to establish with.
+	listener, err := net.Listen("tcp", "127.0.0.1:")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		// Accepts a single connection.
+		conn, err := listener.Accept()
+		if err != nil {
+			t.Log(err)
+			return
+		}
+		defer func() {
+			conn.Close()
+			close(sync)
+		}()
+
+		// A deadline is assigned to the connection to ensure it does not unintentionally live forever.
+		err = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+
+		// Read a message.
+		buf := make([]byte, 1)
+		_, err = conn.Read(buf) // Blocked until remote node sends data.
+		nErr, ok := err.(net.Error)
+		if !ok || !nErr.Timeout() {
+			t.Errorf("expected timeout error; actual: %v", err)
+		}
+
+		sync <- struct{}{}
+
+		// Received a message so extend the deadline.
+		err = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+
+		_, err = conn.Read(buf)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	<-sync
+
+	_, err = conn.Write([]byte("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 1)
+	_, err = conn.Read(buf)
+	if err != io.EOF {
+		t.Errorf("expected server termination; actual: %v", err)
+	}
+}
