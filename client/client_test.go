@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -121,7 +122,7 @@ func TestDialTimeout(t *testing.T) {
 // Alternative DialTimeout utilising a context object with a deadline.
 func TestDialContext(t *testing.T) {
 	// How much time the context is allowed to take to create a connection.
-	dl := time.Now().Add(5 * time.Second)
+	dl := time.Now().Add(5 * time.Nanosecond)
 
 	// Create the context object passing the deadline time.
 	ctx, cancel := context.WithDeadline(context.Background(), dl)
@@ -133,7 +134,7 @@ func TestDialContext(t *testing.T) {
 	// Override dialers Control function to do nothing but sleep, forcing connection to miss the deadline.
 	d.Control = func(_, _ string, _ syscall.RawConn) error {
 		// Sleep long enough to reach context deadline
-		time.Sleep(5*time.Second + time.Millisecond)
+		time.Sleep(5*time.Nanosecond + time.Nanosecond)
 		return nil
 	}
 
@@ -194,3 +195,71 @@ func TestDialContextCancel(t *testing.T) {
 		t.Errorf("expected cancelled context; actual: %q", ctx.Err())
 	}
 }
+
+func TestDialContextCancelFanOut(t *testing.T) {
+	// Creating a single context, intended to be shared by many dialers.
+	ctx, cancel := context.WithDeadline(
+		context.Background(),
+		time.Now().Add(10*time.Second),
+	)
+
+	// Listener to point many dialers to.
+	listener, err := net.Listen("tcp", "127.0.0.1:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	// Only accepting a single connection on this listener.
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			conn.Close()
+		}
+	}()
+
+	dial := func(ctx context.Context, address string, response chan int, id int, wg *sync.WaitGroup) {
+		defer wg.Done()
+
+		var d net.Dialer
+		c, err := d.DialContext(ctx, "tcp", address)
+		if err != nil {
+			return
+		}
+		c.Close()
+
+		// Either cancelled or get response.
+		select {
+		case <-ctx.Done():
+		case response <- id:
+		}
+	}
+
+	res := make(chan int)
+	var wg sync.WaitGroup
+
+	// Spawn many diallers sharing the same context.
+	for i := range 10 {
+		wg.Add(1)
+		go dial(ctx, listener.Addr().String(), res, i+1, &wg)
+	}
+
+	// Once one of the dialers receives a repsonse.
+	response := <-res
+
+	// Cancel immediately.
+	cancel()
+
+	// Wait for all dialers to acknowledge cancelled context and return.
+	wg.Wait()
+	close(res)
+
+	// Expect specifically Cancelled context, e.g. NOT DeadlineExceeded
+	if ctx.Err() != context.Canceled {
+		t.Errorf("expected cancelled context; actual: %s", ctx.Err())
+	}
+
+	t.Logf("dialer %d retrieved the resource", response)
+}
+
+// Deadlines for Read and Write events
